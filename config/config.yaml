@@ -1,0 +1,41 @@
+# Google Drive API Configuration
+google_drive:
+  client_secret_file: "credentials.json"
+  token_path: "token.json"
+  scopes: ["https://www.googleapis.com/auth/drive.file"]
+
+# Cryptography Configuration
+crypto:
+  # Location of the CA certificate
+  ca_cert_path: "crypto/certs/ca.crt"
+  ca_key_path: "crypto/certs/ca.key"
+
+  # Certificate settings
+  cert_validity_days: 365
+  key_size: 4096  # For RSA keys
+  hash_algorithm: "sha256"
+
+  # Group key settings
+  group_key_algorithm: "AES"
+  group_key_size: 256  # bits
+  group_key_mode: "GCM"
+
+  # File encryption settings
+  file_encryption_algorithm: "AES"
+  file_encryption_mode: "GCM"
+  file_encryption_key_size: 256  # bits
+
+  # Key storage
+  key_storage_path: "crypto/keys"
+
+# User Management
+users:
+  certificates_path: "crypto/certs/users"
+  group_members_file: "crypto/group_members.json"
+  revoked_users_file: "crypto/revoked_users.json"
+
+# Application Settings
+app:
+  log_level: "INFO"
+  log_file: "logs/secure_cloud.log"
+  temp_dir: "temp"  # Temporary directory for encryption/decryption operations
