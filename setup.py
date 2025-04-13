@@ -6,7 +6,7 @@ setup(
     description="Secure Cloud Storage Application for Google Drive",
     author="Your Name",
     author_email="your.email@example.com",
-    packages=find_packages(),
+    packages=find_packages(),  # This should find the 'hashed' package
     install_requires=[
         "cryptography>=39.0.0",
         "google-api-python-client>=2.80.0",

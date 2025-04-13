@@ -3,20 +3,20 @@ import click
 import logging
 
 from hashed.config.config_loader import load_config
-from hashed.crypto.certificates import (
+from crypto.certificates import (
     initialize_ca,
     create_user_certificate,
     verify_certificate,
     revoke_certificate
 )
-from hashed.crypto.key_management import (
+from crypto.key_management import (
     initialize_group_key,
     rotate_group_key,
     add_user_to_group,
     remove_user_from_group
 )
-from hashed.crypto.encryption import encrypt_file, decrypt_file
-from hashed.drive.drive_api import upload_file, download_file, list_files
+from crypto.encryption import encrypt_file, decrypt_file
+from drive.drive_api import upload_file, download_file, list_files
 
 # Configure logging
 logger = logging.getLogger("hashed")
