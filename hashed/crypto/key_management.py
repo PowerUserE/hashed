@@ -136,40 +136,6 @@ def add_user_to_group(username, user_cert_path, group_members_file, key_storage_
         logger.info(f"User {username} is already a group member")
         return
 
-    # Get the current group key ID
-    current_key_id = group_data.get("current_key_id")
-    if not current_key_id:
-        # Initialize a new group key if none exists
-        group_key = initialize_group_key(256, key_storage_path, group_members_file)
-        with open(group_members_file, 'r') as f:
-            group_data = json.load(f)
-        current_key_id = group_data.get("current_key_id")
-
-    # Load key metadata
-    key_metadata_path = os.path.join(key_storage_path, f"{current_key_id}.json")
-    with open(key_metadata_path, 'r') as f:
-        key_metadata = json.load(f)
-
-    # Get existing encrypted group keys
-    encrypted_keys_path = os.path.join(key_storage_path, f"{current_key_id}_keys")
-    os.makedirs(encrypted_keys_path, exist_ok=True)
-
-    # If this is the first user, generate the group key
-    if not group_data.get("members"):
-        group_key = generate_group_key(key_metadata.get("key_size", 256))
-    else:
-        # For existing groups, get the group key from an existing member
-        existing_member = group_data["members"][0]
-        existing_encrypted_key_path = os.path.join(encrypted_keys_path, f"{existing_member}.key")
-
-        if not os.path.exists(existing_encrypted_key_path):
-            raise FileNotFoundError(f"Encrypted key not found for existing member: {existing_member}")
-
-        # We need to decrypt this outside this function as we need the private key
-        # This is handled by the get_group_key function that would be called by the
-        # encrypt/decrypt operations
-        # Here, we're just adding the user to the group data
-
     # Add the user to the group
     group_data.setdefault("members", []).append(username)
 
@@ -177,8 +143,20 @@ def add_user_to_group(username, user_cert_path, group_members_file, key_storage_
     with open(group_members_file, 'w') as f:
         json.dump(group_data, f)
 
-    # If this is the first user, encrypt and save the group key for them
+    # If this is the first user, initialize the group key
     if len(group_data["members"]) == 1:
+        # Generate and encrypt the initial group key
+        key_size = 256  # Default key size
+        group_key = initialize_group_key(key_size, key_storage_path, group_members_file)
+
+        # Re-read the group data to get the updated key ID
+        with open(group_members_file, 'r') as f:
+            group_data = json.load(f)
+
+        current_key_id = group_data.get("current_key_id")
+        encrypted_keys_path = os.path.join(key_storage_path, f"{current_key_id}_keys")
+        os.makedirs(encrypted_keys_path, exist_ok=True)
+
         # Encrypt the group key for the user
         encrypted_key = encrypt_group_key_for_user(group_key, user_cert_path)
 
@@ -188,12 +166,80 @@ def add_user_to_group(username, user_cert_path, group_members_file, key_storage_
             f.write(encrypted_key)
 
         # Update key metadata
+        key_metadata_path = os.path.join(key_storage_path, f"{current_key_id}.json")
+        with open(key_metadata_path, 'r') as f:
+            key_metadata = json.load(f)
+
         key_metadata.setdefault("encrypted_for_users", []).append(username)
+
         with open(key_metadata_path, 'w') as f:
             json.dump(key_metadata, f)
+    else:
+        # For subsequent users, we need to generate a new group key and encrypt it for all members
+        # This is essentially a key rotation
+        key_size = 256  # Default key size
+
+        # Generate a new key and encrypt it for all members including the new one
+        new_group_key = generate_group_key(key_size)
+
+        # Generate a unique key ID
+        new_key_id = str(uuid.uuid4())
+
+        # Save key metadata
+        key_metadata_path = os.path.join(key_storage_path, f"{new_key_id}.json")
+        with open(key_metadata_path, 'w') as f:
+            json.dump({
+                "key_id": new_key_id,
+                "key_size": key_size,
+                "encrypted_for_users": []
+            }, f)
+
+        # Create directory for encrypted keys
+        encrypted_keys_path = os.path.join(key_storage_path, f"{new_key_id}_keys")
+        os.makedirs(encrypted_keys_path, exist_ok=True)
+
+        # Encrypt the new key for each group member (including the new one)
+        for member in group_data["members"]:
+            member_cert_path = os.path.join(os.path.dirname(user_cert_path), f"{member}.crt")
+
+            if not os.path.exists(member_cert_path):
+                logger.warning(f"Certificate not found for user: {member}")
+                continue
+
+            # Encrypt the group key for this user
+            encrypted_key = encrypt_group_key_for_user(new_group_key, member_cert_path)
+
+            # Save the encrypted key
+            encrypted_key_path = os.path.join(encrypted_keys_path, f"{member}.key")
+            with open(encrypted_key_path, 'wb') as f:
+                f.write(encrypted_key)
+
+            # Update key metadata
+            with open(key_metadata_path, 'r') as f:
+                key_metadata = json.load(f)
+
+            key_metadata.setdefault("encrypted_for_users", []).append(member)
+
+            with open(key_metadata_path, 'w') as f:
+                json.dump(key_metadata, f)
+
+        # Update the current key ID in the group data
+        # Store previous key ID if it exists
+        previous_key_id = group_data.get("current_key_id")
+        if previous_key_id:
+            # Initialize previous_key_ids if it doesn't exist
+            if "previous_key_ids" not in group_data:
+                group_data["previous_key_ids"] = []
+            # Add current key to previous keys list
+            if previous_key_id not in group_data["previous_key_ids"]:
+                group_data["previous_key_ids"].append(previous_key_id)
+
+        group_data["current_key_id"] = new_key_id
+
+        with open(group_members_file, 'w') as f:
+            json.dump(group_data, f)
 
     logger.info(f"User {username} added to group")
-
 
 def remove_user_from_group(username, group_members_file, cert_dir, key_storage_path):
     """
