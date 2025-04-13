@@ -2,6 +2,7 @@ import os
 import json
 import logging
 import uuid
+import glob
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.backends import default_backend
@@ -49,7 +50,7 @@ def initialize_group_key(key_size, key_storage_path, group_members_file):
     # Create empty group members list if it doesn't exist
     if not os.path.exists(group_members_file):
         with open(group_members_file, 'w') as f:
-            json.dump({"members": [], "current_key_id": key_id}, f)
+            json.dump({"members": [], "current_key_id": key_id, "previous_key_ids": []}, f)
 
     # Create key storage directory if it doesn't exist
     os.makedirs(key_storage_path, exist_ok=True)
@@ -66,6 +67,12 @@ def initialize_group_key(key_size, key_storage_path, group_members_file):
     # Update the group members file with the new key ID
     with open(group_members_file, 'r') as f:
         group_data = json.load(f)
+
+    # Store previous key ID if it exists
+    if "current_key_id" in group_data and group_data["current_key_id"]:
+        previous_keys = group_data.get("previous_key_ids", [])
+        previous_keys.append(group_data["current_key_id"])
+        group_data["previous_key_ids"] = previous_keys
 
     group_data["current_key_id"] = key_id
 
@@ -243,6 +250,16 @@ def rotate_group_key(key_size, group_members_file, cert_dir, key_storage_path):
     with open(group_members_file, 'r') as f:
         group_data = json.load(f)
 
+    # Store previous key ID if it exists
+    previous_key_id = group_data.get("current_key_id")
+    if previous_key_id:
+        # Initialize previous_key_ids if it doesn't exist
+        if "previous_key_ids" not in group_data:
+            group_data["previous_key_ids"] = []
+        # Add current key to previous keys list
+        if previous_key_id not in group_data["previous_key_ids"]:
+            group_data["previous_key_ids"].append(previous_key_id)
+
     # Generate a new group key
     new_group_key = generate_group_key(key_size)
 
@@ -298,7 +315,7 @@ def rotate_group_key(key_size, group_members_file, cert_dir, key_storage_path):
     return new_group_key
 
 
-def get_group_key(username, private_key_path, group_members_file, key_storage_path, password=None):
+def get_group_key(username, private_key_path, group_members_file, key_storage_path, password=None, return_key_id=False):
     """
     Get the current group key for a user
 
@@ -308,9 +325,10 @@ def get_group_key(username, private_key_path, group_members_file, key_storage_pa
         group_members_file (str): Path to the group members file
         key_storage_path (str): Path where encrypted group keys are stored
         password (str, optional): Password to decrypt the private key
+        return_key_id (bool, optional): Whether to return the key ID along with the key
 
     Returns:
-        bytes: The decrypted group key
+        bytes or tuple: The decrypted group key, or (group_key, key_id) if return_key_id is True
     """
     # Load group data
     with open(group_members_file, 'r') as f:
@@ -325,10 +343,50 @@ def get_group_key(username, private_key_path, group_members_file, key_storage_pa
     if not current_key_id:
         raise ValueError("No current group key found")
 
+    # Get the group key using the current key ID
+    group_key = decrypt_group_key_for_user(username, private_key_path, current_key_id, key_storage_path, password)
+
+    if return_key_id:
+        return group_key, current_key_id
+    else:
+        return group_key
+
+
+def get_specific_group_key(username, private_key_path, key_id, key_storage_path, password=None):
+    """
+    Get a specific version of the group key for a user
+
+    Args:
+        username (str): Username requesting the key
+        private_key_path (str): Path to the user's private key
+        key_id (str): ID of the specific group key to retrieve
+        key_storage_path (str): Path where encrypted group keys are stored
+        password (str, optional): Password to decrypt the private key
+
+    Returns:
+        bytes: The decrypted group key
+    """
+    return decrypt_group_key_for_user(username, private_key_path, key_id, key_storage_path, password)
+
+
+def decrypt_group_key_for_user(username, private_key_path, key_id, key_storage_path, password=None):
+    """
+    Decrypt a specific group key for a user
+
+    Args:
+        username (str): Username requesting the key
+        private_key_path (str): Path to the user's private key
+        key_id (str): ID of the group key to decrypt
+        key_storage_path (str): Path where encrypted group keys are stored
+        password (str, optional): Password to decrypt the private key
+
+    Returns:
+        bytes: The decrypted group key
+    """
     # Get path to the encrypted key for this user
-    encrypted_key_path = os.path.join(key_storage_path, f"{current_key_id}_keys", f"{username}.key")
+    encrypted_key_path = os.path.join(key_storage_path, f"{key_id}_keys", f"{username}.key")
     if not os.path.exists(encrypted_key_path):
-        raise FileNotFoundError(f"Encrypted key not found for user: {username}")
+        raise FileNotFoundError(f"Encrypted key not found for user: {username}, key ID: {key_id}")
 
     # Load the user's private key
     with open(private_key_path, 'rb') as f:
@@ -379,3 +437,93 @@ def get_group_key(username, private_key_path, group_members_file, key_storage_pa
     except Exception as e:
         logger.error(f"Error decrypting group key: {str(e)}")
         raise ValueError("Failed to decrypt group key") from e
+
+
+def list_available_keys(key_storage_path):
+    """
+    List all available group keys in the key storage path
+
+    Args:
+        key_storage_path (str): Path where encrypted group keys are stored
+
+    Returns:
+        list: List of key IDs
+    """
+    key_ids = []
+    for key_file in glob.glob(os.path.join(key_storage_path, "*.json")):
+        try:
+            with open(key_file, 'r') as f:
+                key_data = json.load(f)
+                if "key_id" in key_data:
+                    key_ids.append(key_data["key_id"])
+        except Exception as e:
+            logger.warning(f"Error reading key file {key_file}: {str(e)}")
+
+    return key_ids
+
+
+def get_key_for_user_with_fallback(username, private_key_path, group_members_file,
+                                   key_storage_path, password=None, file_key_id=None):
+    """
+    Get the appropriate group key for a user, trying different key versions if necessary
+
+    Args:
+        username (str): Username requesting the key
+        private_key_path (str): Path to the user's private key
+        group_members_file (str): Path to the group members file
+        key_storage_path (str): Path where encrypted group keys are stored
+        password (str, optional): Password to decrypt the private key
+        file_key_id (str, optional): ID of the key used to encrypt the file
+
+    Returns:
+        bytes: The decrypted group key
+    """
+    # Load group data
+    with open(group_members_file, 'r') as f:
+        group_data = json.load(f)
+
+    # Check if user is a member
+    if username not in group_data.get("members", []):
+        raise ValueError(f"User {username} is not a group member")
+
+    # If file_key_id is specified, try that first
+    if file_key_id:
+        try:
+            return decrypt_group_key_for_user(username, private_key_path, file_key_id, key_storage_path, password)
+        except Exception as e:
+            logger.warning(f"Failed to decrypt with specified key ID {file_key_id}: {str(e)}")
+            # Continue to try other keys
+
+    # Try the current key
+    current_key_id = group_data.get("current_key_id")
+    if current_key_id:
+        try:
+            return decrypt_group_key_for_user(username, private_key_path, current_key_id, key_storage_path, password)
+        except Exception as e:
+            logger.warning(f"Failed to decrypt with current key ID {current_key_id}: {str(e)}")
+            # Continue to try previous keys
+
+    # Try previous keys
+    for key_id in group_data.get("previous_key_ids", []):
+        try:
+            return decrypt_group_key_for_user(username, private_key_path, key_id, key_storage_path, password)
+        except Exception as e:
+            logger.warning(f"Failed to decrypt with previous key ID {key_id}: {str(e)}")
+            # Continue to next key
+
+    # If we get here, we couldn't decrypt with any known key
+    # As a last resort, try all available keys
+    available_keys = list_available_keys(key_storage_path)
+    for key_id in available_keys:
+        # Skip keys we've already tried
+        if key_id == current_key_id or key_id in group_data.get("previous_key_ids", []):
+            continue
+
+        try:
+            return decrypt_group_key_for_user(username, private_key_path, key_id, key_storage_path, password)
+        except Exception:
+            # Continue to next key
+            pass
+
+    # If we get here, we couldn't decrypt with any key
+    raise ValueError("Could not decrypt with any available key")
