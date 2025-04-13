@@ -11,7 +11,7 @@ from cryptography.hazmat.backends import default_backend
 logger = logging.getLogger("hashed.crypto.certificates")
 
 
-def initialize_ca(common_name, cert_path, key_path, key_size=4096):
+def initialize_ca(common_name, cert_path, key_path, key_size=4096, password=None):
     """
     Create a Certificate Authority (CA) certificate and private key
 
@@ -20,6 +20,7 @@ def initialize_ca(common_name, cert_path, key_path, key_size=4096):
         cert_path (str): Path to save the CA certificate
         key_path (str): Path to save the CA private key
         key_size (int): Size of the RSA key in bits
+        password (str, optional): Password to encrypt the private key
 
     Returns:
         tuple: (CA certificate, CA private key)
@@ -70,15 +71,23 @@ def initialize_ca(common_name, cert_path, key_path, key_size=4096):
         ), critical=True
     ).sign(private_key, hashes.SHA256(), default_backend())
 
-    # Save CA certificate and private key
+    # Save CA certificate
     with open(cert_path, "wb") as f:
         f.write(ca_cert.public_bytes(serialization.Encoding.PEM))
+
+    # Save CA private key with password protection if provided
+    if password:
+        encryption_algorithm = serialization.BestAvailableEncryption(password.encode())
+        logger.info("Encrypting CA private key with password")
+    else:
+        encryption_algorithm = serialization.NoEncryption()
+        logger.warning("Saving CA private key without password protection")
 
     with open(key_path, "wb") as f:
         f.write(private_key.private_bytes(
             encoding=serialization.Encoding.PEM,
             format=serialization.PrivateFormat.PKCS8,
-            encryption_algorithm=serialization.NoEncryption()
+            encryption_algorithm=encryption_algorithm
         ))
 
     logger.info(f"CA certificate saved to {cert_path}")
@@ -88,7 +97,7 @@ def initialize_ca(common_name, cert_path, key_path, key_size=4096):
 
 
 def create_user_certificate(username, email, cert_path, key_path, ca_cert_path, ca_key_path,
-                            key_size=4096, validity_days=365):
+                            key_size=4096, validity_days=365, user_password=None, ca_password=None):
     """
     Create a user certificate signed by the CA
 
@@ -101,22 +110,42 @@ def create_user_certificate(username, email, cert_path, key_path, ca_cert_path, 
         ca_key_path (str): Path to the CA private key
         key_size (int): Size of the RSA key in bits
         validity_days (int): Number of days the certificate is valid
+        user_password (str, optional): Password to encrypt the user private key
+        ca_password (str, optional): Password to decrypt the CA private key
 
     Returns:
         tuple: (User certificate, User private key)
     """
     logger.info(f"Creating certificate for user: {username}")
 
-    # Load CA certificate and private key
+    # Load CA certificate
     with open(ca_cert_path, "rb") as f:
         ca_cert = x509.load_pem_x509_certificate(f.read(), default_backend())
 
+    # Load CA private key with password if provided
     with open(ca_key_path, "rb") as f:
-        ca_key = serialization.load_pem_private_key(
-            f.read(),
-            password=None,
-            backend=default_backend()
-        )
+        ca_key_data = f.read()
+
+    try:
+        if ca_password:
+            ca_key = serialization.load_pem_private_key(
+                ca_key_data,
+                password=ca_password.encode(),
+                backend=default_backend()
+            )
+        else:
+            # Try without password first
+            ca_key = serialization.load_pem_private_key(
+                ca_key_data,
+                password=None,
+                backend=default_backend()
+            )
+    except (ValueError, TypeError) as e:
+        if "bad decrypt" in str(e).lower() or "password" in str(e).lower():
+            logger.error("Failed to decrypt CA private key. Invalid or missing password.")
+            raise ValueError("Invalid or missing CA password") from e
+        else:
+            raise
 
     # Generate user private key
     private_key = rsa.generate_private_key(
@@ -172,15 +201,23 @@ def create_user_certificate(username, email, cert_path, key_path, ca_cert_path, 
         critical=False
     ).sign(ca_key, hashes.SHA256(), default_backend())
 
-    # Save user certificate and private key
+    # Save user certificate
     with open(cert_path, "wb") as f:
         f.write(user_cert.public_bytes(serialization.Encoding.PEM))
+
+    # Save user private key with password protection if provided
+    if user_password:
+        encryption_algorithm = serialization.BestAvailableEncryption(user_password.encode())
+        logger.info(f"Encrypting private key for user {username} with password")
+    else:
+        encryption_algorithm = serialization.NoEncryption()
+        logger.warning(f"Saving private key for user {username} without password protection")
 
     with open(key_path, "wb") as f:
         f.write(private_key.private_bytes(
             encoding=serialization.Encoding.PEM,
             format=serialization.PrivateFormat.PKCS8,
-            encryption_algorithm=serialization.NoEncryption()
+            encryption_algorithm=encryption_algorithm
         ))
 
     logger.info(f"User certificate saved to {cert_path}")
@@ -291,3 +328,33 @@ def get_certificate_public_key(cert_path):
         cert = x509.load_pem_x509_certificate(f.read(), default_backend())
 
     return cert.public_key()
+
+
+def is_key_encrypted(key_path):
+    """
+    Check if a private key is encrypted with a password
+
+    Args:
+        key_path (str): Path to the private key
+
+    Returns:
+        bool: True if the key is encrypted, False otherwise
+    """
+    with open(key_path, "rb") as f:
+        key_data = f.read()
+
+    # Try to load the key without a password
+    try:
+        serialization.load_pem_private_key(
+            key_data,
+            password=None,
+            backend=default_backend()
+        )
+        # If successful, the key is not encrypted
+        return False
+    except (ValueError, TypeError) as e:
+        # If we get a password-related error, the key is encrypted
+        if "bad decrypt" in str(e).lower() or "password" in str(e).lower():
+            return True
+        # Some other error occurred
+        raise

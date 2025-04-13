@@ -10,7 +10,7 @@ logger = logging.getLogger("hashed.crypto.encryption")
 
 
 def encrypt_file(file_path, output_path, username, group_members_file, cert_dir, key_storage_path,
-                 algorithm="AES", mode="GCM"):
+                 algorithm="AES", mode="GCM", password=None):
     """
     Encrypt a file using the group key
 
@@ -23,6 +23,7 @@ def encrypt_file(file_path, output_path, username, group_members_file, cert_dir,
         key_storage_path (str): Path where encrypted group keys are stored
         algorithm (str): Encryption algorithm to use
         mode (str): Encryption mode to use
+        password (str, optional): Password to decrypt the user's private key
 
     Returns:
         str: Path to the encrypted file
@@ -35,7 +36,13 @@ def encrypt_file(file_path, output_path, username, group_members_file, cert_dir,
         raise FileNotFoundError(f"Private key not found for user: {username}")
 
     # Get the group key
-    group_key = get_group_key(username, private_key_path, group_members_file, key_storage_path)
+    try:
+        group_key = get_group_key(username, private_key_path, group_members_file, key_storage_path, password)
+    except ValueError as e:
+        if "password" in str(e).lower():
+            logger.error(f"Password error: {str(e)}")
+            raise ValueError(f"Password error: {str(e)}")
+        raise
 
     # Read the file to encrypt
     with open(file_path, 'rb') as f:
@@ -118,7 +125,8 @@ def encrypt_file(file_path, output_path, username, group_members_file, cert_dir,
     return output_path
 
 
-def decrypt_file(file_path, output_path, username, group_members_file, cert_dir, key_storage_path):
+def decrypt_file(file_path, output_path, username, group_members_file, cert_dir, key_storage_path,
+                 password=None):
     """
     Decrypt a file using the group key
 
@@ -129,6 +137,7 @@ def decrypt_file(file_path, output_path, username, group_members_file, cert_dir,
         group_members_file (str): Path to the group members file
         cert_dir (str): Directory containing user certificates
         key_storage_path (str): Path where encrypted group keys are stored
+        password (str, optional): Password to decrypt the user's private key
 
     Returns:
         str: Path to the decrypted file
@@ -141,7 +150,13 @@ def decrypt_file(file_path, output_path, username, group_members_file, cert_dir,
         raise FileNotFoundError(f"Private key not found for user: {username}")
 
     # Get the group key
-    group_key = get_group_key(username, private_key_path, group_members_file, key_storage_path)
+    try:
+        group_key = get_group_key(username, private_key_path, group_members_file, key_storage_path, password)
+    except ValueError as e:
+        if "password" in str(e).lower():
+            logger.error(f"Password error: {str(e)}")
+            raise ValueError(f"Password error: {str(e)}")
+        raise
 
     # Read the encrypted file
     with open(file_path, 'rb') as f:

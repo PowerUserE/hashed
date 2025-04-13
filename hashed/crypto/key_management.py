@@ -298,7 +298,7 @@ def rotate_group_key(key_size, group_members_file, cert_dir, key_storage_path):
     return new_group_key
 
 
-def get_group_key(username, private_key_path, group_members_file, key_storage_path):
+def get_group_key(username, private_key_path, group_members_file, key_storage_path, password=None):
     """
     Get the current group key for a user
 
@@ -307,6 +307,7 @@ def get_group_key(username, private_key_path, group_members_file, key_storage_pa
         private_key_path (str): Path to the user's private key
         group_members_file (str): Path to the group members file
         key_storage_path (str): Path where encrypted group keys are stored
+        password (str, optional): Password to decrypt the private key
 
     Returns:
         bytes: The decrypted group key
@@ -331,24 +332,50 @@ def get_group_key(username, private_key_path, group_members_file, key_storage_pa
 
     # Load the user's private key
     with open(private_key_path, 'rb') as f:
-        private_key = serialization.load_pem_private_key(
-            f.read(),
-            password=None,
-            backend=default_backend()
-        )
+        private_key_data = f.read()
+
+    try:
+        # Try to load with password if provided
+        if password:
+            private_key = serialization.load_pem_private_key(
+                private_key_data,
+                password=password.encode(),
+                backend=default_backend()
+            )
+        else:
+            # Try without password
+            try:
+                private_key = serialization.load_pem_private_key(
+                    private_key_data,
+                    password=None,
+                    backend=default_backend()
+                )
+            except (ValueError, TypeError) as e:
+                if "bad decrypt" in str(e).lower() or "password" in str(e).lower():
+                    raise ValueError("Private key is encrypted. Password required.") from e
+                raise
+    except Exception as e:
+        if "bad decrypt" in str(e).lower():
+            logger.error("Failed to decrypt private key. Invalid password.")
+            raise ValueError("Invalid password for private key") from e
+        logger.error(f"Error loading private key: {str(e)}")
+        raise
 
     # Load the encrypted group key
     with open(encrypted_key_path, 'rb') as f:
         encrypted_key = f.read()
 
     # Decrypt the group key
-    group_key = private_key.decrypt(
-        encrypted_key,
-        padding.OAEP(
-            mgf=padding.MGF1(algorithm=hashes.SHA256()),
-            algorithm=hashes.SHA256(),
-            label=None
+    try:
+        group_key = private_key.decrypt(
+            encrypted_key,
+            padding.OAEP(
+                mgf=padding.MGF1(algorithm=hashes.SHA256()),
+                algorithm=hashes.SHA256(),
+                label=None
+            )
         )
-    )
-
-    return group_key
+        return group_key
+    except Exception as e:
+        logger.error(f"Error decrypting group key: {str(e)}")
+        raise ValueError("Failed to decrypt group key") from e
