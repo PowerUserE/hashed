@@ -1,7 +1,7 @@
 # Google Drive API Configuration
 google_drive:
-  client_secret_file: "credentials.json"
-  token_path: "token.json"
+  client_secret_file: "hashed/config/credentials.json"
+  token_path: "hashed/config/token.json"
   scopes: ["https://www.googleapis.com/auth/drive.file"]
 
 # Cryptography Configuration
