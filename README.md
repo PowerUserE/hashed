@@ -1,193 +1,125 @@
-# Hashed - Secure Cloud Storage for Google Drive
+# Hashed
 
-Hashed is a secure cloud storage application that encrypts files locally before uploading them to Google Drive. It ensures that only authorized members of your secure group can decrypt and access the files, while they remain encrypted and unreadable to anyone else, including the cloud provider.
+Hashed is a command-line tool that encrypts files for a group of people before storing them in Google Drive. Google only receives encrypted content. Each member has their own private key, and when someone is removed, the group key changes so they cannot open files uploaded afterwards.
 
-## Features
+I built it in April 2025 for a university computer networks project, then fixed its security bugs, added tests and tidied it up in December 2026. **It is a demo that runs on a single computer and has not been security audited. Please don't rely on it to protect important files.** See [Limits](#limits).
 
-- **Client-side Encryption**: Files are encrypted on your device before upload and decrypted after download.
-- **Group-based Access Control**: Only authorized group members can decrypt files.
-- **Certificate-based Authentication**: Uses X.509 certificates to securely identify users.
-- **Secure Key Management**: Group encryption keys are securely distributed using public-key cryptography.
-- **User Revocation**: Ability to revoke access for specific users and rotate encryption keys.
-- **Google Drive Integration**: Seamlessly works with Google Drive for cloud storage.
-- **Password-Protected Private Keys**: Private keys can be encrypted with password protection for additional security.
+## Install
 
-## Architecture
-
-Hashed implements a secure cloud storage system with the following components:
-
-1. **Certificate Authority (CA)**: For issuing and validating user certificates.
-2. **Group Key Management**: Handles the creation, distribution, and rotation of the shared group encryption key.
-3. **File Encryption/Decryption**: Uses AES-256 in GCM mode for authenticated encryption of files.
-4. **Google Drive API**: For uploading and downloading encrypted files.
-5. **Password-based Key Encryption**: Uses PBKDF2 and AES-256 to protect private keys.
-
-## Installation
+You need Python 3.10 or newer.
 
 ```bash
-# Clone the repository
-git clone https://github.com/yourusername/hashed.git
+git clone https://github.com/PowerUserE/hashed.git
 cd hashed
-
-# Install the package and dependencies
-pip install -e .
+python3 -m venv .venv
+source .venv/bin/activate
+pip install .
 ```
 
-## Prerequisites
+On Windows, activate with `.venv\Scripts\activate` instead. Hashed has not been tested on Windows.
 
-1. Python 3.9 or higher
-2. Google API credentials (client secret file)
-   - Create a project in the [Google Developer Console](https://console.developers.google.com/)
-   - Enable the Google Drive API
-   - Create OAuth 2.0 credentials and download the client secret JSON file
-   - Place the client secret file in the config directory
+## Quick start
 
-## Initial Setup
+This sets up a group with two members, Alice and Bob. You can run it from any folder. The first line keeps the demo's keys in their own folder, so you can delete it afterwards.
 
-1. Initialize the Certificate Authority:
 ```bash
-# With password protection (recommended)
-hashed cert init-ca --ca-name "Your CA Name" --password
+export HASHED_HOME="$HOME/hashed-demo"
 
-# Without password protection
-hashed cert init-ca --ca-name "Your CA Name" --no-password
-```
-
-2. Create user certificates:
-```bash
-# With password protection (recommended)
-hashed cert create-user --username alice --email alice@example.com --password
-hashed cert create-user --username bob --email bob@example.com --password
-
-# Without password protection
+hashed cert init-ca --ca-name "Demo CA" --no-password
 hashed cert create-user --username alice --email alice@example.com --no-password
 hashed cert create-user --username bob --email bob@example.com --no-password
-```
 
-3. Initialize the secure group:
-```bash
 hashed group init
-```
-
-4. Add users to the group:
-```bash
 hashed group add-user --username alice
 hashed group add-user --username bob
 ```
 
-## Usage
+`--no-password` keeps the demo short. Without it, Hashed asks for a password to protect each private key, which is what you should use for anything other than a demo.
 
-### Uploading Files
-
-To encrypt and upload a file to Google Drive:
+The remaining steps need a Google account and the [Google Drive setup](#google-drive-setup) below. Alice uploads a file:
 
 ```bash
-hashed file upload --file-path /path/to/file.txt --username alice
+echo "hello from alice" > hello.txt
+hashed file upload --file-path hello.txt --username alice
 ```
 
-If the user's private key is password-protected, you will be prompted to enter the password.
-
-### Downloading Files
-
-To download and decrypt a file from Google Drive:
+The first time, a browser window opens so you can sign in to Google. The command prints the file's Google Drive ID, and `hashed file list` shows it again later. Bob downloads the file using that ID:
 
 ```bash
-hashed file download --file-id FILE_ID_FROM_GOOGLE_DRIVE --output-path /path/to/save/file.txt --username bob
+hashed file download --file-id FILE_ID --output-path hello-copy.txt --username bob
 ```
 
-If the user's private key is password-protected, you will be prompted to enter the password.
-
-### Listing Files
-
-To list files in Google Drive:
+Now remove Bob. The group key changes, and he cannot open anything Alice uploads from here on:
 
 ```bash
-hashed file list
+hashed group remove-user --username bob
 ```
 
-### User Management
+## Google Drive setup
 
-To remove a user from the group (and revoke their access):
+1. In the [Google Cloud console](https://console.cloud.google.com/), create a project and enable the **Google Drive API**.
+2. Set up the OAuth consent screen. While the app is in testing mode, add your own Google account as a test user.
+3. Create an OAuth client ID of type **Desktop app** and download its JSON file.
+4. Save that file as `credentials.json` in the state folder: `~/.hashed`, or `~/hashed-demo` if you followed the quick start.
+
+Hashed asks only for access to files it created itself (the `drive.file` scope). Your sign-in is saved next to the credentials as `token.json`. Keep both files private.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `hashed cert init-ca` | Create the certificate authority (CA) that signs user certificates |
+| `hashed cert create-user` | Create a private key and certificate for a user |
+| `hashed cert revoke` | Permanently stop trusting a username, and optionally remove them from the group |
+| `hashed group init` | Create an empty group |
+| `hashed group add-user` | Add a user and change the group key |
+| `hashed group remove-user` | Remove a user and change the group key |
+| `hashed group rotate-key` | Change the group key |
+| `hashed file upload` | Encrypt a file and upload it |
+| `hashed file download` | Download a file and decrypt it |
+| `hashed file list` | List the files Hashed has stored in Drive |
+
+Add `--help` to any command for its options, or use `hashed --debug ...` for detailed logs.
+
+### Where things are stored
+
+Keys, certificates, group state, logs and the Google sign-in all live in one folder, `~/.hashed`. To use another, set `HASHED_HOME` or pass `--home` before the command:
 
 ```bash
-hashed group remove-user --username charlie
+hashed --home /path/to/folder group rotate-key
 ```
 
-To rotate the group key:
+Back this folder up. If you lose the private keys in it, the encrypted files cannot be recovered.
+
+To change settings such as the RSA key size, put just those settings in a YAML file and pass it with `hashed --config my-settings.yaml ...`. The defaults are in [`hashed/config/config.yaml`](hashed/config/config.yaml).
+
+## How it works
+
+1. **Certificates.** The CA signs a certificate for each user, linking their username to their RSA public key.
+2. **Group key.** The group shares one random AES-256 key. Hashed encrypts a copy of it with each member's public key (RSA-OAEP), so only their private key can open it. First it checks that the member's certificate was signed by this group's CA, carries the right username, is in date and has not been revoked.
+3. **Files.** Each file is encrypted with the group key using AES-256-GCM, which also detects any change to the content. The encrypted file records which version of the group key it needs.
+4. **Membership changes.** Adding or removing a member creates a new group key for the current members. Members keep their copies of earlier keys, so they can still open older files.
+
+## Limits
+
+- **One computer only.** Every member's keys sit in the same folder, and there is no way to send keys or group state to another machine. Anyone who can read that folder can use any private key that has no password.
+- **Not audited.** Nobody has independently reviewed the cryptography or the code.
+- **New members cannot open older files.** They only receive group keys created from the moment they join.
+- **Removal is not retroactive.** A removed member keeps the older group keys and anything they already copied. Files uploaded before their removal are not re-encrypted.
+- **Revoking is not removing.** A revoked user gets no new group keys, but can still open new files until the key changes. `cert revoke` offers to remove them at the same time.
+- **File names are visible.** Google can see each file's name, its approximate size and when it was uploaded.
+- **Large files need memory.** Files are read into memory whole, not streamed.
+- **Certificates last one year.** After that, a member gets no new group keys until you create a new certificate for them, which also replaces their private key and locks them out of older files.
+
+## Development
 
 ```bash
-hashed group rotate-key
+pip install -e ".[test]"
+pytest
 ```
 
-## Security Considerations
-
-- Private keys can be stored with password encryption for additional security
-- The group key is rotated when a user is removed from the group
-- Files are encrypted using authenticated encryption (AES-GCM)
-- All cryptographic operations happen locally; the cloud provider only sees encrypted data
-- Passwords are never stored; they are only used for decrypting private keys when needed
-
-## Password Protection
-
-The application supports password protection for private keys:
-
-- Both CA and user private keys can be password-protected
-- Passwords are never stored in the application
-- The application uses industry-standard PBKDF2 key derivation and AES-256 encryption for key protection
-- You'll be prompted for passwords when performing operations that require private key access
-- Different passwords can be used for different users and the CA
-
-Best practices for password security:
-
-- Use strong, unique passwords (at least 12 characters, mix of letters, numbers, and symbols)
-- Don't reuse passwords across different keys or other services
-- Store passwords securely (e.g., in a password manager)
-- Consider using a passphrase (a sentence or sequence of words) for better security and memorability
-
-## Developer Documentation
-
-### Project Structure
-
-```
-hashed/
-├── README.md
-├── requirements.txt
-├── setup.py
-├── main.py
-├── cli.py
-├── config/
-│   └── config.yaml
-├── crypto/
-│   ├── certificates.py
-│   ├── key_management.py
-│   └── encryption.py
-├── drive/
-│   ├── drive_auth.py
-│   └── drive_api.py
-├── logs/
-│   └── secure_cloud.log
-└── tests/
-    ├── test_crypto.py
-    ├── test_drive.py
-    └── test_integration.py
-```
-
-### Key Components
-
-1. **Certificate Management (`crypto/certificates.py`)**: Handles creation and validation of X.509 certificates for users, with support for password-protected private keys.
-
-2. **Key Management (`crypto/key_management.py`)**: Manages the group encryption key, including generation, encryption for each user, rotation, and secure retrieval.
-
-3. **File Encryption (`crypto/encryption.py`)**: Implements the encryption and decryption of files using the group key.
-
-4. **Google Drive API (`drive/drive_api.py` & `drive/drive_auth.py`)**: Interfaces with Google Drive for cloud storage operations.
-
-5. **Command Line Interface (`cli.py`)**: Provides a user-friendly command-line interface for all operations, including secure password entry.
-
-## Contributing
-
-Contributions are welcome! Please feel free to submit a Pull Request.
+The tests use throwaway keys and a fake Google Drive, so they need no account or network access.
 
 ## License
 
-This project is licensed under the MIT License - see the LICENSE file for details.
+[MIT](LICENSE)

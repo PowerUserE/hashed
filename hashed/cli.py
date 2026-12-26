@@ -1,456 +1,303 @@
-import os
-import click
-import logging
+"""Command-line interface."""
+import contextlib
 import getpass
+import logging
+import os
+import tempfile
+
+import click
 
 from hashed.config.config_loader import load_config
-from crypto.certificates import (
-    initialize_ca,
+from hashed.crypto.certificates import (
+    check_username,
     create_user_certificate,
-    verify_certificate,
+    initialize_ca,
+    is_key_encrypted,
     revoke_certificate,
-    is_key_encrypted
 )
-from crypto.key_management import (
-    initialize_group_key,
-    rotate_group_key,
+from hashed.crypto.encryption import decrypt_file, encrypt_file, private_key_path_for
+from hashed.crypto.key_management import (
     add_user_to_group,
-    remove_user_from_group
+    initialize_group,
+    load_group,
+    remove_user_from_group,
+    rotate_group_key,
 )
-from crypto.encryption import encrypt_file, decrypt_file
-from drive.drive_api import upload_file, download_file, list_files
+from hashed.drive.drive_api import download_file, list_files, upload_file
 
-# Configure logging
 logger = logging.getLogger("hashed")
 
 
-@click.group()
-@click.option('--debug/--no-debug', default=False, help='Enable debug logging')
-@click.option('--config', default='config/config.yaml', help='Path to config file')
-@click.pass_context
-def cli(ctx, debug, config):
-    """Hashed - Secure Cloud Storage for Google Drive"""
-    # Set up logging
-    log_level = logging.DEBUG if debug else logging.INFO
-    logging.basicConfig(
-        level=log_level,
-        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-        filename=os.path.join(os.path.dirname(__file__), 'logs', 'secure_cloud.log')
-    )
+def setup_logging(log_file, debug):
+    """Log to a file, and show warnings (or everything, with --debug) on screen."""
+    for handler in logger.handlers[:]:
+        logger.removeHandler(handler)
+        handler.close()
+    logger.setLevel(logging.DEBUG if debug else logging.INFO)
 
-    # Add console handler
+    file_handler = logging.FileHandler(log_file)
+    file_handler.setFormatter(
+        logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
+    logger.addHandler(file_handler)
+
     console = logging.StreamHandler()
-    console.setLevel(log_level)
-    formatter = logging.Formatter('%(levelname)s - %(message)s')
-    console.setFormatter(formatter)
+    console.setLevel(logging.DEBUG if debug else logging.WARNING)
+    console.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
     logger.addHandler(console)
 
-    # Load config
-    config_path = os.path.join(os.path.dirname(__file__), config)
+
+@contextlib.contextmanager
+def reported_as(action):
+    """Turn any failure into a one-line error; the traceback is logged with --debug."""
     try:
-        ctx.obj = {'config': load_config(config_path)}
-        logger.debug(f"Configuration loaded from {config_path}")
+        yield
+    except (click.ClickException, click.Abort, click.exceptions.Exit):
+        raise
     except Exception as e:
-        logger.error(f"Failed to load configuration: {str(e)}")
-        raise click.ClickException(f"Could not load configuration: {str(e)}")
+        logger.debug(f"Could not {action}", exc_info=True)
+        raise click.ClickException(f"Could not {action}: {e}")
 
 
-# Certificate Management Commands
+def ask_new_password(owner):
+    """Ask twice for a new password. Returns None if the user confirms having none."""
+    password = getpass.getpass(f"New password for {owner} private key: ")
+    if password != getpass.getpass("Confirm password: "):
+        raise click.ClickException("Passwords do not match")
+    if not password:
+        click.confirm("Password is empty. Continue without password protection?", abort=True)
+        return None
+    return password
+
+
+def ask_password_if_needed(key_path, owner):
+    if is_key_encrypted(key_path):
+        return getpass.getpass(f"Password for {owner} private key: ")
+    return None
+
+
+def membership_paths(config):
+    return {
+        "group_members_file": config["users"]["group_members_file"],
+        "cert_dir": config["users"]["certificates_path"],
+        "key_storage_path": config["crypto"]["key_storage_path"],
+        "ca_cert_path": config["crypto"]["ca_cert_path"],
+        "revoked_users_file": config["users"]["revoked_users_file"],
+    }
+
+
+def file_paths(config):
+    return {
+        "group_members_file": config["users"]["group_members_file"],
+        "cert_dir": config["users"]["certificates_path"],
+        "key_storage_path": config["crypto"]["key_storage_path"],
+    }
+
+
+@click.group()
+@click.option("--home", envvar="HASHED_HOME", default="~/.hashed", show_default=True,
+              type=click.Path(file_okay=False),
+              help="Folder for keys, group state and logs. Also set by HASHED_HOME.")
+@click.option("--config", type=click.Path(exists=True, dir_okay=False),
+              help="YAML file with settings to override.")
+@click.option("--debug/--no-debug", default=False, help="Show detailed logs.")
+@click.version_option(package_name="hashed")
+@click.pass_context
+def cli(ctx, home, config, debug):
+    """Encrypt files for a group before storing them in Google Drive."""
+    with reported_as("start"):
+        home = os.path.expanduser(home)
+        os.makedirs(home, mode=0o700, exist_ok=True)
+        settings = load_config(home, config)
+        for folder in (
+            os.path.dirname(settings["crypto"]["ca_cert_path"]),
+            os.path.dirname(settings["crypto"]["ca_key_path"]),
+            settings["crypto"]["key_storage_path"],
+            settings["users"]["certificates_path"],
+            os.path.dirname(settings["users"]["group_members_file"]),
+            os.path.dirname(settings["users"]["revoked_users_file"]),
+            os.path.dirname(settings["google_drive"]["token_path"]),
+            os.path.dirname(settings["app"]["log_file"]),
+            settings["app"]["temp_dir"],
+        ):
+            os.makedirs(folder, exist_ok=True)
+        setup_logging(settings["app"]["log_file"], debug)
+    ctx.obj = settings
+
+
 @cli.group()
 def cert():
-    """Certificate management commands"""
-    pass
+    """Create and revoke certificates."""
 
 
-@cert.command('init-ca')
-@click.option('--ca-name', required=True, help='Name for the Certificate Authority')
-@click.option('--password/--no-password', default=True, help='Encrypt CA private key with password')
-@click.pass_context
-def init_ca(ctx, ca_name, password):
-    """Initialize a new Certificate Authority"""
-    try:
-        config = ctx.obj['config']
-        ca_cert_path = config['crypto']['ca_cert_path']
-        ca_key_path = config['crypto']['ca_key_path']
-        key_size = config['crypto']['key_size']
-
-        # Ensure directory exists
-        os.makedirs(os.path.dirname(ca_cert_path), exist_ok=True)
-
-        if os.path.exists(ca_cert_path) or os.path.exists(ca_key_path):
-            if not click.confirm('CA certificate or key already exists. Overwrite?'):
-                return
-
-        # Get password if requested
-        ca_password = None
-        if password:
-            ca_password = getpass.getpass("Enter password for CA private key: ")
-            confirm_password = getpass.getpass("Confirm password: ")
-
-            if ca_password != confirm_password:
-                raise click.ClickException("Passwords do not match")
-
-            if not ca_password:
-                if not click.confirm("Password is empty. Continue without password protection?"):
-                    return
-                ca_password = None
-
-        initialize_ca(ca_name, ca_cert_path, ca_key_path, key_size, ca_password)
-        click.echo(f"CA initialized with name: {ca_name}")
-        logger.info(f"CA initialized with name: {ca_name}")
-    except Exception as e:
-        logger.error(f"Failed to initialize CA: {str(e)}")
-        raise click.ClickException(f"Failed to initialize CA: {str(e)}")
-
-
-@cert.command('create-user')
-@click.option('--username', required=True, help='Username for the certificate')
-@click.option('--email', required=True, help='Email for the certificate')
-@click.option('--password/--no-password', default=True, help='Encrypt user private key with password')
-@click.pass_context
-def create_user(ctx, username, email, password):
-    """Create a new user certificate signed by the CA"""
-    try:
-        config = ctx.obj['config']
-        ca_cert_path = config['crypto']['ca_cert_path']
-        ca_key_path = config['crypto']['ca_key_path']
-        user_cert_dir = config['users']['certificates_path']
-
-        # Ensure directory exists
-        os.makedirs(user_cert_dir, exist_ok=True)
-
-        cert_path = os.path.join(user_cert_dir, f"{username}.crt")
-        key_path = os.path.join(user_cert_dir, f"{username}.key")
-
+@cert.command("init-ca")
+@click.option("--ca-name", required=True, help="Name for the Certificate Authority")
+@click.option("--password/--no-password", default=True, help="Protect the CA private key with a password")
+@click.pass_obj
+def init_ca(config, ca_name, password):
+    """Create the Certificate Authority (CA) that signs user certificates."""
+    with reported_as("create the CA"):
+        cert_path, key_path = config["crypto"]["ca_cert_path"], config["crypto"]["ca_key_path"]
         if os.path.exists(cert_path) or os.path.exists(key_path):
-            if not click.confirm(f'Certificate or key for {username} already exists. Overwrite?'):
-                return
-
-        # Check if CA key is password-protected
-        ca_password = None
-        if os.path.exists(ca_key_path):
-            try:
-                with open(ca_key_path, 'rb') as f:
-                    ca_key_data = f.read()
-
-                # Check if the file starts with encrypted key header
-                if b'ENCRYPTED' in ca_key_data:
-                    ca_password = getpass.getpass("Enter password for CA private key: ")
-            except Exception:
-                logger.error("Failed to check CA key encryption")
-
-        # Get user password if requested
-        user_password = None
-        if password:
-            user_password = getpass.getpass("Enter password for user private key: ")
-            confirm_password = getpass.getpass("Confirm password: ")
-
-            if user_password != confirm_password:
-                raise click.ClickException("Passwords do not match")
-
-            if not user_password:
-                if not click.confirm("Password is empty. Continue without password protection?"):
-                    return
-                user_password = None
-
-        create_user_certificate(
-            username,
-            email,
-            cert_path,
-            key_path,
-            ca_cert_path,
-            ca_key_path,
-            config['crypto']['key_size'],
-            config['crypto']['cert_validity_days'],
-            user_password,
-            ca_password
-        )
-        click.echo(f"Certificate created for user: {username}")
-        logger.info(f"Certificate created for user: {username}")
-    except Exception as e:
-        logger.error(f"Failed to create user certificate: {str(e)}")
-        raise click.ClickException(f"Failed to create user certificate: {str(e)}")
+            click.confirm("A CA already exists. Replacing it makes every existing user certificate "
+                          "invalid. Replace it?", abort=True)
+        ca_password = ask_new_password("the CA's") if password else None
+        initialize_ca(ca_name, cert_path, key_path, config["crypto"]["key_size"], ca_password)
+        click.echo(f"CA created: {ca_name}")
 
 
-@cert.command('revoke')
-@click.option('--username', required=True, help='Username of the certificate to revoke')
-@click.pass_context
-def revoke(ctx, username):
-    """Revoke a user's certificate"""
-    try:
-        config = ctx.obj['config']
-        revoke_certificate(
-            username,
-            config['users']['revoked_users_file']
-        )
-        click.echo(f"Certificate revoked for user: {username}")
-        logger.info(f"Certificate revoked for user: {username}")
+@cert.command("create-user")
+@click.option("--username", required=True, help="Username for the certificate")
+@click.option("--email", required=True, help="Email for the certificate")
+@click.option("--password/--no-password", default=True, help="Protect the user's private key with a password")
+@click.pass_obj
+def create_user(config, username, email, password):
+    """Create a private key and CA-signed certificate for a user."""
+    with reported_as("create the user certificate"):
+        check_username(username)
+        crypto = config["crypto"]
+        cert_path = os.path.join(config["users"]["certificates_path"], f"{username}.crt")
+        key_path = os.path.join(config["users"]["certificates_path"], f"{username}.key")
 
-        # Ask if user should also be removed from group
-        if click.confirm('Also remove user from the group?'):
-            remove_user_from_group(
-                username,
-                config['users']['group_members_file'],
-                config['users']['certificates_path'],
-                config['crypto']['key_storage_path']
-            )
-            click.echo(f"User {username} removed from group and group key rotated")
-            logger.info(f"User {username} removed from group and group key rotated")
-    except Exception as e:
-        logger.error(f"Failed to revoke certificate: {str(e)}")
-        raise click.ClickException(f"Failed to revoke certificate: {str(e)}")
+        if not (os.path.exists(crypto["ca_cert_path"]) and os.path.exists(crypto["ca_key_path"])):
+            raise click.ClickException("No CA exists yet. Create one with: hashed cert init-ca")
+        if os.path.exists(cert_path) or os.path.exists(key_path):
+            click.confirm(f"{username} already has a certificate. Replacing it means they can no "
+                          "longer open files encrypted so far. Replace it?", abort=True)
+
+        ca_password = ask_password_if_needed(crypto["ca_key_path"], "the CA's")
+        user_password = ask_new_password(f"{username}'s") if password else None
+        create_user_certificate(username, email, cert_path, key_path, crypto["ca_cert_path"],
+                                crypto["ca_key_path"], crypto["key_size"],
+                                crypto["cert_validity_days"], user_password, ca_password)
+        click.echo(f"Certificate created for {username}")
 
 
-# Group Management Commands
+@cert.command("revoke")
+@click.option("--username", required=True, help="Username of the certificate to revoke")
+@click.pass_obj
+def revoke(config, username):
+    """Stop trusting a user's certificate. This cannot be undone."""
+    with reported_as("revoke the certificate"):
+        check_username(username)
+        users = config["users"]
+        is_member = (os.path.exists(users["group_members_file"])
+                     and username in load_group(users["group_members_file"])["members"])
+        cert_path = os.path.join(users["certificates_path"], f"{username}.crt")
+        if not is_member and not os.path.exists(cert_path):
+            raise click.ClickException(f"No certificate found for {username}")
+
+        revoke_certificate(username, users["revoked_users_file"])
+        click.echo(f"Certificate revoked for {username}")
+
+        if is_member:
+            if click.confirm("Also remove them from the group and change the group key?"):
+                remove_user_from_group(username, **membership_paths(config))
+                click.echo(f"{username} removed and group key changed")
+            else:
+                click.echo(f"{username} still holds the current group key and can open new files "
+                           "until you run: hashed group rotate-key")
+
+
 @cli.group()
 def group():
-    """Group management commands"""
-    pass
+    """Manage group members and the group key."""
 
 
-@group.command('init')
-@click.pass_context
-def init_group(ctx):
-    """Initialize the secure group and create the first group key"""
-    try:
-        config = ctx.obj['config']
-        key_path = config['crypto']['key_storage_path']
-        group_members_file = config['users']['group_members_file']
-
-        # Ensure directories exist
-        os.makedirs(key_path, exist_ok=True)
-        os.makedirs(os.path.dirname(group_members_file), exist_ok=True)
-
+@group.command("init")
+@click.pass_obj
+def init_group(config):
+    """Create an empty group."""
+    with reported_as("create the group"):
+        group_members_file = config["users"]["group_members_file"]
         if os.path.exists(group_members_file):
-            if not click.confirm('Group already initialized. Re-initialize and create new group key?'):
-                return
-
-        initialize_group_key(
-            config['crypto']['group_key_size'],
-            key_path,
-            group_members_file
-        )
-        click.echo("Group initialized with new group key")
-        logger.info("Group initialized with new group key")
-    except Exception as e:
-        logger.error(f"Failed to initialize group: {str(e)}")
-        raise click.ClickException(f"Failed to initialize group: {str(e)}")
+            click.confirm("A group already exists. Starting again removes all its members. "
+                          "Continue?", abort=True)
+        initialize_group(group_members_file)
+        click.echo("Group created. Add members with: hashed group add-user")
 
 
-@group.command('add-user')
-@click.option('--username', required=True, help='Username to add to the group')
-@click.pass_context
-def add_user(ctx, username):
-    """Add a user to the secure group"""
-    try:
-        config = ctx.obj['config']
-        cert_dir = config['users']['certificates_path']
-        cert_path = os.path.join(cert_dir, f"{username}.crt")
-        revoked_users_file = config['users']['revoked_users_file']
-
-        # Verify user certificate
-        if not os.path.exists(cert_path):
-            raise click.ClickException(f"Certificate for user {username} not found")
-
-        # Check if the user is revoked
-        if os.path.exists(revoked_users_file):
-            if verify_certificate(cert_path, revoked_users_file) == False:
-                raise click.ClickException(f"Certificate for user {username} is revoked")
-
-        add_user_to_group(
-            username,
-            cert_path,
-            config['users']['group_members_file'],
-            config['crypto']['key_storage_path']
-        )
-        click.echo(f"User {username} added to the group")
-        logger.info(f"User {username} added to the group")
-    except Exception as e:
-        logger.error(f"Failed to add user to group: {str(e)}")
-        raise click.ClickException(f"Failed to add user to group: {str(e)}")
+@group.command("add-user")
+@click.option("--username", required=True, help="Username to add to the group")
+@click.pass_obj
+def add_user(config, username):
+    """Add a user and change the group key."""
+    with reported_as(f"add {username}"):
+        check_username(username)
+        add_user_to_group(username, **membership_paths(config))
+        click.echo(f"{username} added to the group")
 
 
-@group.command('remove-user')
-@click.option('--username', required=True, help='Username to remove from the group')
-@click.pass_context
-def remove_user(ctx, username):
-    """Remove a user from the secure group and rotate the group key"""
-    try:
-        config = ctx.obj['config']
-        remove_user_from_group(
-            username,
-            config['users']['group_members_file'],
-            config['users']['certificates_path'],
-            config['crypto']['key_storage_path']
-        )
-        click.echo(f"User {username} removed from group and group key rotated")
-        logger.info(f"User {username} removed from group and group key rotated")
-    except Exception as e:
-        logger.error(f"Failed to remove user from group: {str(e)}")
-        raise click.ClickException(f"Failed to remove user from group: {str(e)}")
+@group.command("remove-user")
+@click.option("--username", required=True, help="Username to remove from the group")
+@click.pass_obj
+def remove_user(config, username):
+    """Remove a user and change the group key."""
+    with reported_as(f"remove {username}"):
+        remove_user_from_group(username, **membership_paths(config))
+        click.echo(f"{username} removed and group key changed")
 
 
-@group.command('rotate-key')
-@click.pass_context
-def rotate_key(ctx):
-    """Rotate the group encryption key"""
-    try:
-        config = ctx.obj['config']
-        rotate_group_key(
-            config['crypto']['group_key_size'],
-            config['users']['group_members_file'],
-            config['users']['certificates_path'],
-            config['crypto']['key_storage_path']
-        )
-        click.echo("Group key rotated successfully")
-        logger.info("Group key rotated successfully")
-    except Exception as e:
-        logger.error(f"Failed to rotate group key: {str(e)}")
-        raise click.ClickException(f"Failed to rotate group key: {str(e)}")
+@group.command("rotate-key")
+@click.pass_obj
+def rotate_key(config):
+    """Change the group key."""
+    with reported_as("change the group key"):
+        rotate_group_key(**membership_paths(config))
+        click.echo("Group key changed")
 
 
-# File Operation Commands
 @cli.group()
 def file():
-    """File operations (encrypt, decrypt, upload, download)"""
-    pass
+    """Upload, download and list encrypted files."""
 
 
-@file.command('upload')
-@click.option('--file-path', required=True, help='Path to the file to encrypt and upload')
-@click.option('--username', required=True, help='Username performing the operation')
-@click.pass_context
-def upload(ctx, file_path, username):
-    """Encrypt and upload a file to Google Drive"""
-    try:
-        config = ctx.obj['config']
-        temp_dir = config['app']['temp_dir']
+@file.command("upload")
+@click.option("--file-path", required=True, type=click.Path(exists=True, dir_okay=False),
+              help="File to encrypt and upload")
+@click.option("--username", required=True, help="Group member to encrypt as")
+@click.pass_obj
+def upload(config, file_path, username):
+    """Encrypt a file and upload it to Google Drive."""
+    with reported_as("upload the file"):
+        key_path = private_key_path_for(username, config["users"]["certificates_path"])
+        password = ask_password_if_needed(key_path, f"{username}'s")
+        file_name = os.path.basename(file_path)
 
-        # Ensure temp directory exists
-        os.makedirs(temp_dir, exist_ok=True)
-
-        # Verify the user is a group member
-        group_members_file = config['users']['group_members_file']
-        cert_dir = config['users']['certificates_path']
-        key_storage_path = config['crypto']['key_storage_path']
-
-        # Check if private key is password-protected
-        private_key_path = os.path.join(cert_dir, f"{username}.key")
-        user_password = None
-
-        if os.path.exists(private_key_path) and is_key_encrypted(private_key_path):
-            user_password = getpass.getpass(f"Enter password for {username}'s private key: ")
-
-        # Extract filename from path
-        filename = os.path.basename(file_path)
-
-        # Encrypt the file
-        encrypted_path = os.path.join(temp_dir, f"{filename}.encrypted")
-        encrypt_file(
-            file_path,
-            encrypted_path,
-            username,
-            group_members_file,
-            cert_dir,
-            key_storage_path,
-            config['crypto']['file_encryption_algorithm'],
-            config['crypto']['file_encryption_mode'],
-            user_password
-        )
-        click.echo(f"File encrypted: {filename}")
-
-        # Upload the encrypted file
-        file_id = upload_file(
-            encrypted_path,
-            filename,
-            config['google_drive']['token_path'],
-            config['google_drive']['client_secret_file'],
-            config['google_drive']['scopes']
-        )
-        click.echo(f"File uploaded to Google Drive with ID: {file_id}")
-        logger.info(f"File {filename} encrypted and uploaded by {username} with ID: {file_id}")
-
-        # Clean up temp file
-        os.remove(encrypted_path)
-    except Exception as e:
-        logger.error(f"Failed to encrypt and upload file: {str(e)}")
-        raise click.ClickException(f"Failed to encrypt and upload file: {str(e)}")
+        with tempfile.TemporaryDirectory(dir=config["app"]["temp_dir"]) as temp_dir:
+            encrypted_path = os.path.join(temp_dir, "upload.encrypted")
+            encrypt_file(file_path, encrypted_path, username, **file_paths(config),
+                         mode=config["crypto"]["file_encryption_mode"], password=password)
+            file_id = upload_file(encrypted_path, file_name, **config["google_drive"])
+        click.echo(f"Encrypted and uploaded {file_name}. Google Drive ID: {file_id}")
 
 
-@file.command('download')
-@click.option('--file-id', required=True, help='Google Drive ID of the file to download')
-@click.option('--output-path', required=True, help='Path to save the decrypted file')
-@click.option('--username', required=True, help='Username performing the operation')
-@click.pass_context
-def download(ctx, file_id, output_path, username):
-    """Download and decrypt a file from Google Drive"""
-    try:
-        config = ctx.obj['config']
-        temp_dir = config['app']['temp_dir']
+@file.command("download")
+@click.option("--file-id", required=True, help="Google Drive ID of the file")
+@click.option("--output-path", required=True, type=click.Path(dir_okay=False),
+              help="Where to save the decrypted file")
+@click.option("--username", required=True, help="Group member to decrypt as")
+@click.pass_obj
+def download(config, file_id, output_path, username):
+    """Download a file from Google Drive and decrypt it."""
+    with reported_as("download the file"):
+        key_path = private_key_path_for(username, config["users"]["certificates_path"])
+        password = ask_password_if_needed(key_path, f"{username}'s")
 
-        # Ensure temp directory exists
-        os.makedirs(temp_dir, exist_ok=True)
-
-        # Download the encrypted file
-        encrypted_path = os.path.join(temp_dir, f"{file_id}.encrypted")
-        file_name = download_file(
-            file_id,
-            encrypted_path,
-            config['google_drive']['token_path'],
-            config['google_drive']['client_secret_file'],
-            config['google_drive']['scopes']
-        )
-        click.echo(f"File downloaded from Google Drive: {file_name}")
-
-        # Check if private key is password-protected
-        cert_dir = config['users']['certificates_path']
-        private_key_path = os.path.join(cert_dir, f"{username}.key")
-        user_password = None
-
-        if os.path.exists(private_key_path) and is_key_encrypted(private_key_path):
-            user_password = getpass.getpass(f"Enter password for {username}'s private key: ")
-
-        # Decrypt the file
-        decrypt_file(
-            encrypted_path,
-            output_path,
-            username,
-            config['users']['group_members_file'],
-            config['users']['certificates_path'],
-            config['crypto']['key_storage_path'],
-            user_password
-        )
-        click.echo(f"File decrypted and saved to: {output_path}")
-        logger.info(f"File {file_name} downloaded and decrypted by {username} to {output_path}")
-
-        # Clean up temp file
-        os.remove(encrypted_path)
-    except Exception as e:
-        logger.error(f"Failed to download and decrypt file: {str(e)}")
-        raise click.ClickException(f"Failed to download and decrypt file: {str(e)}")
+        with tempfile.TemporaryDirectory(dir=config["app"]["temp_dir"]) as temp_dir:
+            encrypted_path = os.path.join(temp_dir, "download.encrypted")
+            file_name = download_file(file_id, encrypted_path, **config["google_drive"])
+            decrypt_file(encrypted_path, output_path, username, **file_paths(config),
+                         password=password)
+        click.echo(f"Downloaded and decrypted {file_name} to {output_path}")
 
 
-@file.command('list')
-@click.pass_context
-def list_drive_files(ctx):
-    """List files in Google Drive"""
-    try:
-        config = ctx.obj['config']
-        files = list_files(
-            config['google_drive']['token_path'],
-            config['google_drive']['client_secret_file'],
-            config['google_drive']['scopes']
-        )
-
-        click.echo("Files in Google Drive:")
-        for file in files:
-            click.echo(f"ID: {file['id']} | Name: {file['name']}")
-
-        logger.info(f"Listed {len(files)} files from Google Drive")
-    except Exception as e:
-        logger.error(f"Failed to list files: {str(e)}")
-        raise click.ClickException(f"Failed to list files: {str(e)}")
-
-
-if __name__ == '__main__':
-    cli()
+@file.command("list")
+@click.pass_obj
+def list_drive_files(config):
+    """List the files this app has stored in Google Drive."""
+    with reported_as("list files"):
+        files = list_files(**config["google_drive"])
+        if not files:
+            click.echo("No files found")
+        for item in files:
+            click.echo(f"{item['id']}  {item['name']}")

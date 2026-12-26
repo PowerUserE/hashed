@@ -1,270 +1,164 @@
-import os
-import logging
-import struct
-import json
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from cryptography.hazmat.primitives import hashes, hmac
-from cryptography.hazmat.backends import default_backend
+"""
+File encryption with the group key.
 
-from hashed.crypto.key_management import get_group_key, get_specific_group_key
+Encrypted file layout (integers are big-endian):
+    "HASHED" | version (2) | key ID length (2) | key ID | nonce length (2) | nonce |
+    tag length (2) | tag | ciphertext length (8) | ciphertext
+
+Version 1 files have no key ID and are opened with the current group key.
+A 12-byte nonce means AES-GCM; a 16-byte one means AES-CBC with HMAC-SHA256.
+"""
+import logging
+import os
+import struct
+import uuid
+
+from cryptography.exceptions import InvalidSignature, InvalidTag
+from cryptography.hazmat.primitives import hashes, hmac, padding
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+from hashed.crypto.certificates import check_username
+from hashed.crypto.key_management import get_group_key, unwrap_group_key
+from hashed.files import write_atomic
 
 logger = logging.getLogger("hashed.crypto.encryption")
 
+MAGIC = b"HASHED"
+VERSION = 2
+
+
+def private_key_path_for(username, cert_dir):
+    """Return the path of a user's private key, checking that it exists."""
+    check_username(username)
+    path = os.path.join(cert_dir, f"{username}.key")
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"No private key found for {username}")
+    return path
+
+
+def _hmac(key, data):
+    h = hmac.HMAC(key, hashes.SHA256())
+    h.update(data)
+    return h
+
+
+def _encrypt(key, plaintext, mode):
+    """Return (nonce, tag, ciphertext)."""
+    if mode == "GCM":
+        nonce = os.urandom(12)
+        encryptor = Cipher(algorithms.AES(key), modes.GCM(nonce)).encryptor()
+        ciphertext = encryptor.update(plaintext) + encryptor.finalize()
+        return nonce, encryptor.tag, ciphertext
+    if mode == "CBC":
+        nonce = os.urandom(16)
+        padder = padding.PKCS7(128).padder()
+        encryptor = Cipher(algorithms.AES(key), modes.CBC(nonce)).encryptor()
+        ciphertext = (encryptor.update(padder.update(plaintext) + padder.finalize())
+                      + encryptor.finalize())
+        return nonce, _hmac(key, nonce + ciphertext).finalize(), ciphertext
+    raise ValueError(f"Unsupported encryption mode: {mode} (use GCM or CBC)")
+
+
+def _decrypt(key, nonce, tag, ciphertext):
+    """Return the plaintext, or raise ValueError if the file was altered."""
+    try:
+        if len(nonce) == 12:
+            decryptor = Cipher(algorithms.AES(key), modes.GCM(nonce, tag)).decryptor()
+            return decryptor.update(ciphertext) + decryptor.finalize()
+        if len(nonce) == 16:
+            _hmac(key, nonce + ciphertext).verify(tag)
+            decryptor = Cipher(algorithms.AES(key), modes.CBC(nonce)).decryptor()
+            unpadder = padding.PKCS7(128).unpadder()
+            return (unpadder.update(decryptor.update(ciphertext) + decryptor.finalize())
+                    + unpadder.finalize())
+        raise ValueError(f"Unsupported nonce size: {len(nonce)}")
+    except (InvalidTag, InvalidSignature, ValueError) as e:
+        raise ValueError("Decryption failed: the file is damaged or was tampered with") from e
+
+
+def _read_exactly(f, size):
+    data = f.read(size)
+    if len(data) != size:
+        raise ValueError("Encrypted file is damaged or incomplete")
+    return data
+
+
+def _read_field(f):
+    return _read_exactly(f, struct.unpack(">H", _read_exactly(f, 2))[0])
+
+
+def _read_encrypted(path):
+    """Return (key ID or None, nonce, tag, ciphertext)."""
+    with open(path, "rb") as f:
+        if f.read(len(MAGIC)) != MAGIC:
+            raise ValueError("Not a file encrypted by hashed")
+        version = struct.unpack(">H", _read_exactly(f, 2))[0]
+        if version not in (1, 2):
+            raise ValueError(f"Unsupported file version: {version}")
+
+        key_id = None
+        if version == 2:
+            try:
+                # The ID becomes part of a path, so accept nothing but a UUID.
+                key_id = str(uuid.UUID(_read_field(f).decode("ascii")))
+            except ValueError as e:
+                raise ValueError("Encrypted file is damaged or incomplete") from e
+
+        nonce = _read_field(f)
+        tag = _read_field(f)
+        size = struct.unpack(">Q", _read_exactly(f, 8))[0]
+        ciphertext = f.read()
+        if len(ciphertext) != size:
+            raise ValueError("Encrypted file is damaged or incomplete")
+        return key_id, nonce, tag, ciphertext
+
 
 def encrypt_file(file_path, output_path, username, group_members_file, cert_dir, key_storage_path,
-                 algorithm="AES", mode="GCM", password=None):
+                 mode="GCM", password=None):
     """
-    Encrypt a file using the group key
+    Encrypt a file with the current group key
 
     Args:
         file_path (str): Path to the file to encrypt
         output_path (str): Path to save the encrypted file
-        username (str): Username performing the encryption
+        username (str): Group member performing the encryption
         group_members_file (str): Path to the group members file
-        cert_dir (str): Directory containing user certificates
-        key_storage_path (str): Path where encrypted group keys are stored
-        algorithm (str): Encryption algorithm to use
-        mode (str): Encryption mode to use
-        password (str, optional): Password to decrypt the user's private key
-
-    Returns:
-        str: Path to the encrypted file
+        cert_dir (str): Directory containing user certificates and private keys
+        key_storage_path (str): Directory holding wrapped group keys
+        mode (str): "GCM" or "CBC"
+        password (str, optional): Password of the user's private key
     """
-    logger.info(f"Encrypting file: {file_path}")
+    private_key_path = private_key_path_for(username, cert_dir)
+    group_key, key_id = get_group_key(username, private_key_path, group_members_file,
+                                      key_storage_path, password)
 
-    # Get the user's private key path
-    private_key_path = os.path.join(cert_dir, f"{username}.key")
-    if not os.path.exists(private_key_path):
-        raise FileNotFoundError(f"Private key not found for user: {username}")
-
-    # Get the group key and key_id
-    try:
-        group_key, key_id = get_group_key(username, private_key_path, group_members_file, key_storage_path, password,
-                                          return_key_id=True)
-    except ValueError as e:
-        if "password" in str(e).lower():
-            logger.error(f"Password error: {str(e)}")
-            raise ValueError(f"Password error: {str(e)}")
-        raise
-
-    # Read the file to encrypt
-    with open(file_path, 'rb') as f:
+    with open(file_path, "rb") as f:
         plaintext = f.read()
+    nonce, tag, ciphertext = _encrypt(group_key, plaintext, mode)
 
-    # Generate a random nonce/IV
-    if mode == "GCM":
-        # For GCM, 96 bits is recommended
-        nonce = os.urandom(12)
-    else:
-        # For CBC, use block size (16 bytes for AES)
-        nonce = os.urandom(16)
-
-    # Create the cipher
-    if algorithm == "AES" and mode == "GCM":
-        cipher = Cipher(
-            algorithms.AES(group_key),
-            modes.GCM(nonce),
-            backend=default_backend()
-        )
-        encryptor = cipher.encryptor()
-
-        # Encrypt the file
-        ciphertext = encryptor.update(plaintext) + encryptor.finalize()
-
-        # Get the tag for AEAD
-        tag = encryptor.tag
-
-        # Write the encrypted file with metadata
-        with open(output_path, 'wb') as f:
-            # Format: MAGIC_BYTES + VERSION + KEY_ID_LENGTH + KEY_ID + NONCE_SIZE + NONCE + TAG_SIZE + TAG + CIPHERTEXT
-            f.write(b'HASHED')  # Magic bytes to identify our encrypted files
-            f.write(struct.pack('>H', 2))  # Version (updated to 2 for key ID support)
-            # Write the key ID
-            key_id_bytes = key_id.encode('utf-8')
-            f.write(struct.pack('>H', len(key_id_bytes)))  # Key ID length
-            f.write(key_id_bytes)  # Key ID
-            f.write(struct.pack('>H', len(nonce)))  # Nonce size
-            f.write(nonce)  # Nonce
-            f.write(struct.pack('>H', len(tag)))  # Tag size
-            f.write(tag)  # GCM tag
-            f.write(struct.pack('>Q', len(ciphertext)))  # Ciphertext size
-            f.write(ciphertext)  # Ciphertext
-
-    elif algorithm == "AES" and mode == "CBC":
-        # For CBC mode, we need to handle padding manually
-        # This example uses PKCS7 padding
-        cipher = Cipher(
-            algorithms.AES(group_key),
-            modes.CBC(nonce),
-            backend=default_backend()
-        )
-        encryptor = cipher.encryptor()
-
-        # Add PKCS7 padding
-        block_size = 16  # AES block size
-        padding_length = block_size - (len(plaintext) % block_size)
-        padded_plaintext = plaintext + (bytes([padding_length]) * padding_length)
-
-        # Encrypt the file
-        ciphertext = encryptor.update(padded_plaintext) + encryptor.finalize()
-
-        # Calculate HMAC for authentication
-        h = hmac.HMAC(group_key, hashes.SHA256(), backend=default_backend())
-        h.update(nonce + ciphertext)
-        tag = h.finalize()
-
-        # Write the encrypted file with metadata
-        with open(output_path, 'wb') as f:
-            # Format: MAGIC_BYTES + VERSION + KEY_ID_LENGTH + KEY_ID + NONCE_SIZE + NONCE + TAG_SIZE + TAG + CIPHERTEXT
-            f.write(b'HASHED')  # Magic bytes to identify our encrypted files
-            f.write(struct.pack('>H', 2))  # Version (updated to 2 for key ID support)
-            # Write the key ID
-            key_id_bytes = key_id.encode('utf-8')
-            f.write(struct.pack('>H', len(key_id_bytes)))  # Key ID length
-            f.write(key_id_bytes)  # Key ID
-            f.write(struct.pack('>H', len(nonce)))  # Nonce size
-            f.write(nonce)  # IV
-            f.write(struct.pack('>H', len(tag)))  # Tag size
-            f.write(tag)  # HMAC tag
-            f.write(struct.pack('>Q', len(ciphertext)))  # Ciphertext size
-            f.write(ciphertext)  # Ciphertext
-    else:
-        raise ValueError(f"Unsupported algorithm/mode combination: {algorithm}/{mode}")
-
-    logger.info(f"File encrypted successfully: {output_path}")
-
-    return output_path
+    header = MAGIC + struct.pack(">H", VERSION)
+    for field in (key_id.encode("ascii"), nonce, tag):
+        header += struct.pack(">H", len(field)) + field
+    write_atomic(output_path, header + struct.pack(">Q", len(ciphertext)) + ciphertext)
+    logger.info(f"Encrypted {file_path}")
 
 
 def decrypt_file(file_path, output_path, username, group_members_file, cert_dir, key_storage_path,
                  password=None):
     """
-    Decrypt a file using the group key
+    Decrypt a file with the group key it was encrypted with
 
-    Args:
-        file_path (str): Path to the encrypted file
-        output_path (str): Path to save the decrypted file
-        username (str): Username performing the decryption
-        group_members_file (str): Path to the group members file
-        cert_dir (str): Directory containing user certificates
-        key_storage_path (str): Path where encrypted group keys are stored
-        password (str, optional): Password to decrypt the user's private key
-
-    Returns:
-        str: Path to the decrypted file
+    Nothing is written unless the whole file passes its integrity check.
+    Arguments are the same as for encrypt_file.
     """
-    logger.info(f"Decrypting file: {file_path}")
+    private_key_path = private_key_path_for(username, cert_dir)
+    key_id, nonce, tag, ciphertext = _read_encrypted(file_path)
 
-    # Get the user's private key path
-    private_key_path = os.path.join(cert_dir, f"{username}.key")
-    if not os.path.exists(private_key_path):
-        raise FileNotFoundError(f"Private key not found for user: {username}")
-
-    # Read the encrypted file header to determine the key ID
-    with open(file_path, 'rb') as f:
-        # Read and verify the magic bytes
-        magic = f.read(6)
-        if magic != b'HASHED':
-            raise ValueError("Not a valid encrypted file")
-
-        # Read the version
-        version = struct.unpack('>H', f.read(2))[0]
-
-        # Handle different version formats
-        if version == 1:
-            # Version 1 doesn't have key ID, use current key
-            key_id = None  # Will use the current key
-            # Continue reading the rest of the header for version 1
-            nonce_size = struct.unpack('>H', f.read(2))[0]
-            nonce = f.read(nonce_size)
-            tag_size = struct.unpack('>H', f.read(2))[0]
-            tag = f.read(tag_size)
-            ciphertext_size = struct.unpack('>Q', f.read(8))[0]
-            ciphertext = f.read(ciphertext_size)
-        elif version == 2:
-            # Version 2 includes key ID
-            key_id_size = struct.unpack('>H', f.read(2))[0]
-            key_id = f.read(key_id_size).decode('utf-8')
-            # Read the rest of the header
-            nonce_size = struct.unpack('>H', f.read(2))[0]
-            nonce = f.read(nonce_size)
-            tag_size = struct.unpack('>H', f.read(2))[0]
-            tag = f.read(tag_size)
-            ciphertext_size = struct.unpack('>Q', f.read(8))[0]
-            ciphertext = f.read(ciphertext_size)
-        else:
-            raise ValueError(f"Unsupported version: {version}")
-
-    # Get the appropriate group key based on the key ID
-    try:
-        if key_id is None:
-            # For version 1 files, try the current key first
-            group_key = get_group_key(username, private_key_path, group_members_file, key_storage_path, password)
-        else:
-            # For version 2 files, get the specific key version
-            group_key = get_specific_group_key(username, private_key_path, key_id, key_storage_path, password)
-    except ValueError as e:
-        if "password" in str(e).lower():
-            logger.error(f"Password error: {str(e)}")
-            raise ValueError(f"Password error: {str(e)}")
-        # If we couldn't find the specific key version or decrypt with current key
-        if key_id is None:
-            # For version 1 files, we could try to look for old keys, but this requires listing
-            # all available keys and trying them, which is beyond this implementation
-            logger.error("Could not decrypt file with current key and file doesn't specify key ID")
-            raise ValueError("File was encrypted with an unknown key version")
-        else:
-            logger.error(f"Could not find or decrypt with key ID: {key_id}")
-            raise ValueError(f"Key version {key_id} not found or not accessible")
-
-    # Determine the algorithm and mode based on nonce size
-    if len(nonce) == 12:
-        # Likely AES-GCM
-        cipher = Cipher(
-            algorithms.AES(group_key),
-            modes.GCM(nonce, tag),
-            backend=default_backend()
-        )
-        decryptor = cipher.decryptor()
-
-        try:
-            # Decrypt the file
-            plaintext = decryptor.update(ciphertext) + decryptor.finalize()
-        except Exception as e:
-            logger.error(f"Decryption failed: {str(e)}")
-            raise ValueError("Decryption failed. The file may be corrupted or tampered with.")
-
-    elif len(nonce) == 16:
-        # Likely AES-CBC
-        # Verify the HMAC first
-        h = hmac.HMAC(group_key, hashes.SHA256(), backend=default_backend())
-        h.update(nonce + ciphertext)
-        try:
-            h.verify(tag)
-        except Exception:
-            logger.error("HMAC verification failed")
-            raise ValueError("HMAC verification failed. The file may be corrupted or tampered with.")
-
-        # Decrypt the file
-        cipher = Cipher(
-            algorithms.AES(group_key),
-            modes.CBC(nonce),
-            backend=default_backend()
-        )
-        decryptor = cipher.decryptor()
-
-        padded_plaintext = decryptor.update(ciphertext) + decryptor.finalize()
-
-        # Remove PKCS7 padding
-        padding_length = padded_plaintext[-1]
-        plaintext = padded_plaintext[:-padding_length]
+    if key_id is None:
+        group_key, _ = get_group_key(username, private_key_path, group_members_file,
+                                     key_storage_path, password)
     else:
-        raise ValueError(f"Unsupported nonce size: {len(nonce)}")
+        group_key = unwrap_group_key(username, private_key_path, key_id, key_storage_path, password)
 
-    # Write the decrypted file
-    with open(output_path, 'wb') as f:
-        f.write(plaintext)
-
-    logger.info(f"File decrypted successfully: {output_path}")
-
-    return output_path
+    write_atomic(output_path, _decrypt(group_key, nonce, tag, ciphertext))
+    logger.info(f"Decrypted to {output_path}")

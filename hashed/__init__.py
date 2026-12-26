@@ -1,2 +1,1 @@
-# Hashed - Secure Cloud Storage Application
-__version__ = '0.1.0'
+"""Encrypt files for a group before storing them in Google Drive."""
